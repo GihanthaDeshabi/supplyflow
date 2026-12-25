@@ -1,0 +1,22 @@
+line-length = 110
+target-version = "py312"
+extend-exclude = ["services/*/migrations/versions", ".local"]
+
+[lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "S", "SIM", "RUF"]
+ignore = [
+  "S101",   # assert is how pytest works
+  "S311",   # random is used for jitter and demo data, not for secrets
+  "S603",   # dev scripts run fixed commands
+  "B008",   # FastAPI's Depends() in defaults
+  "E501",   # the formatter decides line length
+  "RUF001",
+  "RUF012",
+]
+
+[lint.per-file-ignores]
+"services/*/tests/*" = ["S105", "S106", "ASYNC240"]
+"scripts/*" = ["S310", "S607", "UP036", "SIM112", "RUF005"]
+
+[lint.isort]
+known-first-party = ["app", "supplyflow_common"]

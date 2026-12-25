@@ -1,0 +1,114 @@
+# docker compose up --build     then open http://localhost:8080
+#
+# Needs a .env file: copy .env.example and replace every "change-me" (JWT_SECRET needs 32
+# characters or more, INTERNAL_API_TOKEN 24 or more). `python scripts/dev.py setup` also does it.
+name: supplyflow
+
+x-backend: &backend
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+
+x-backend-env: &backend-env
+  ENVIRONMENT: docker
+  REDIS_URL: redis://redis:6379/0
+  JWT_SECRET: ${JWT_SECRET:?copy .env.example to .env first}
+  INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?copy .env.example to .env first}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?copy .env.example to .env first}
+      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD}
+      INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD}
+      ORDER_DB_PASSWORD: ${ORDER_DB_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      # -h: the temporary server that runs init.sh does not listen on TCP, so this waits for init.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 5s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
+  identity:
+    <<: *backend
+    build: { context: services, args: { SERVICE: identity-service } }
+    environment:
+      <<: *backend-env
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      DATABASE_URL: postgresql+asyncpg://supplyflow_identity:${IDENTITY_DB_PASSWORD}@postgres/supplyflow_identity
+    ports: ["127.0.0.1:8001:8000"] # this computer only, for Swagger
+
+  inventory:
+    <<: *backend
+    build: { context: services, args: { SERVICE: inventory-service } }
+    environment:
+      <<: *backend-env
+      DATABASE_URL: postgresql+asyncpg://supplyflow_inventory:${INVENTORY_DB_PASSWORD}@postgres/supplyflow_inventory
+    ports: ["127.0.0.1:8002:8000"]
+
+  orders:
+    <<: *backend
+    build: { context: services, args: { SERVICE: order-service } }
+    environment:
+      <<: *backend-env
+      DATABASE_URL: postgresql+asyncpg://supplyflow_order:${ORDER_DB_PASSWORD}@postgres/supplyflow_order
+      IDENTITY_SERVICE_URL: http://identity:8000
+      INVENTORY_SERVICE_URL: http://inventory:8000
+      TAX_RATE: ${TAX_RATE:-0.08}
+    ports: ["127.0.0.1:8003:8000"]
+
+  # Loads the demo data once; does nothing when data exists.
+  # To start over: docker compose run --rm seed python /scripts/seed.py --reset
+  seed:
+    build: { context: services, args: { SERVICE: identity-service } }
+    depends_on:
+      identity: { condition: service_healthy }
+      inventory: { condition: service_healthy }
+      orders: { condition: service_healthy }
+    restart: "no"
+    healthcheck: { disable: true }
+    volumes: ["./scripts:/scripts:ro"]
+    environment:
+      DEMO_PASSWORD: ${DEMO_PASSWORD}
+      TAX_RATE: ${TAX_RATE:-0.08}
+      IDENTITY_DATABASE_URL: postgresql://supplyflow_identity:${IDENTITY_DB_PASSWORD}@postgres/supplyflow_identity
+      INVENTORY_DATABASE_URL: postgresql://supplyflow_inventory:${INVENTORY_DB_PASSWORD}@postgres/supplyflow_inventory
+      ORDER_DATABASE_URL: postgresql://supplyflow_order:${ORDER_DB_PASSWORD}@postgres/supplyflow_order
+    command: ["python", "/scripts/seed.py"]
+
+  web:
+    build: frontend
+    restart: unless-stopped
+
+  gateway:
+    image: nginx:1.29-alpine
+    restart: unless-stopped
+    volumes: ["./gateway/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["${GATEWAY_PORT:-8080}:80"]
+    depends_on:
+      identity: { condition: service_healthy }
+      inventory: { condition: service_healthy }
+      orders: { condition: service_healthy }
+      web: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/api/v1/health/identity"]
+      interval: 10s
+      retries: 5
+
+volumes:
+  postgres-data:
